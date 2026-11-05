@@ -79,7 +79,7 @@ def assistant(id, parent, text, at):
             "content": [{"type": "text", "text": text}],
             "api": "anthropic-messages",
             "provider": "anthropic",
-            "model": "claude-sonnet-4-5",
+            "model": "claude-sonnet-5-5",
             "usage": {
                 "input": 4,
                 "output": 212,
