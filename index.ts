@@ -13,11 +13,6 @@ const PREVIEW_WIDTH = 80;
 const PICKER_MIN_ROWS = 8;
 const PICKER_LIST_MAX_WIDTH = 52;
 
-type AssistantMessage = Extract<
-  Extract<SessionEntry, { type: "message" }>["message"],
-  { role: "assistant" }
->;
-
 export type Fence = {
   lang: string;
   code: string;
@@ -27,48 +22,61 @@ export type Block = Fence & {
   age: number;
 };
 
-export function extractFencedBlocks(text: string): Fence[] {
-  const fence = /```(\w*)\n([\s\S]*?)```/g;
-  const fences: Fence[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = fence.exec(text)) !== null) {
-    const code = match[2]?.trim();
-    if (code) fences.push({ lang: match[1] ?? "", code });
-  }
-  return fences;
+const OPENER = /^ *(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/;
+
+function dedent(lines: string[]): string {
+  const indent = Math.min(
+    ...lines.filter((line) => line.trim()).map((line) => line.length - line.trimStart().length),
+  );
+  return lines
+    .map((line) => line.slice(indent))
+    .join("\n")
+    .replace(/^\s*\n|\s+$/g, "");
 }
 
-function collectFences(message: AssistantMessage): Fence[] {
+export function extractFencedBlocks(text: string): Fence[] {
+  const lines = text.split("\n");
   const fences: Fence[] = [];
-  for (const block of message.content) {
-    if (
-      block.type === "toolCall" &&
-      block.name.toLowerCase() === "bash" &&
-      typeof block.arguments.command === "string"
-    ) {
-      fences.push({ lang: "bash", code: block.arguments.command });
-    } else if (block.type === "text") {
-      fences.push(...extractFencedBlocks(block.text));
-    }
+  for (let i = 0; i < lines.length; i++) {
+    const open = OPENER.exec(lines[i] as string);
+    if (!open) continue;
+    const marker = open[1] as string;
+    const closer = new RegExp(`^ *${marker[0]}{${marker.length},}\\s*$`);
+    let end = i + 1;
+    while (end < lines.length && !closer.test(lines[end] as string)) end++;
+    const body = lines.slice(i + 1, end);
+    const code = dedent(body);
+    if (code) fences.push({ lang: open[2] ?? "", code }, ...extractFencedBlocks(body.join("\n")));
+    i = end;
   }
   return fences;
 }
 
 export function findRecentBlocks(branch: SessionEntry[]): Block[] {
-  const blocks: Block[] = [];
+  const fenced: Block[] = [];
+  const commands: Block[] = [];
   let age = 0;
   for (let i = branch.length - 1; i >= 0 && age < RECENT_REPLIES; i--) {
     const entry = branch[i];
     if (entry?.type !== "message" || entry.message.role !== "assistant") continue;
     age++;
-    for (const fence of collectFences(entry.message)) blocks.push({ ...fence, age });
+    for (const block of entry.message.content) {
+      if (block.type === "text") {
+        for (const fence of extractFencedBlocks(block.text)) fenced.push({ ...fence, age });
+      } else if (
+        block.type === "toolCall" &&
+        block.name.toLowerCase() === "bash" &&
+        typeof block.arguments.command === "string"
+      ) {
+        commands.push({ lang: "bash", code: block.arguments.command, age });
+      }
+    }
   }
-  return blocks;
+  return [...fenced, ...commands];
 }
 
-function truncate(text: string, max = PREVIEW_WIDTH): string {
-  const firstLine = text.split("\n")[0] ?? "";
-  return firstLine.length > max ? `${firstLine.slice(0, max - 3)}...` : firstLine;
+function preview(code: string): string {
+  return truncateToWidth(code.split("\n")[0] ?? "", PREVIEW_WIDTH, "…");
 }
 
 function pickBlock(ctx: ExtensionContext, blocks: Block[]): Promise<Block | undefined> {
@@ -105,7 +113,7 @@ function pickBlock(ctx: ExtensionContext, blocks: Block[]): Promise<Block | unde
           const left = truncateToWidth(
             block === undefined
               ? ""
-              : `${index === cursor ? theme.fg("accent", "❯ ") : "  "}${theme.fg("dim", `R${block.age}`)} ${truncate(block.code)}`,
+              : `${index === cursor ? theme.fg("accent", "❯ ") : "  "}${theme.fg("dim", `R${block.age}`)} ${preview(block.code)}`,
             listWidth,
             "…",
             true,
@@ -133,7 +141,7 @@ function pickBlock(ctx: ExtensionContext, blocks: Block[]): Promise<Block | unde
 }
 
 async function selectBlock(ctx: ExtensionContext, blocks: Block[]): Promise<Block | undefined> {
-  const labels = blocks.map((block) => `R${block.age} ${truncate(block.code)}`);
+  const labels = blocks.map((block) => `R${block.age} ${preview(block.code)}`);
   const choice = await ctx.ui.select("Which block to copy?", labels);
   return choice === undefined ? undefined : blocks[labels.indexOf(choice)];
 }
@@ -141,7 +149,9 @@ async function selectBlock(ctx: ExtensionContext, blocks: Block[]): Promise<Bloc
 export default function (pi: ExtensionAPI) {
   pi.registerCommand(COMMAND, {
     description: `Copy a code block from the last ${RECENT_REPLIES} assistant replies to clipboard`,
-    handler: async (_args, ctx) => {
+    getArgumentCompletions: (prefix) =>
+      "last".startsWith(prefix) ? [{ value: "last", label: "last", description: "Copy the newest block without a picker" }] : null,
+    handler: async (args, ctx) => {
       const blocks = findRecentBlocks(ctx.sessionManager.getBranch());
 
       if (blocks.length === 0) {
@@ -153,20 +163,17 @@ export default function (pi: ExtensionAPI) {
       }
 
       const block =
-        blocks.length === 1
+        blocks.length === 1 || args.trim() === "last"
           ? (blocks[0] as Block)
           : ctx.mode === "tui"
             ? await pickBlock(ctx, blocks)
             : await selectBlock(ctx, blocks);
-      if (block === undefined) {
-        ctx.ui.notify("Cancelled", "info");
-        return;
-      }
+      if (block === undefined) return;
 
       try {
         await copyToClipboard(block.code);
         ctx.ui.notify(
-          `Copied from reply ${block.age}: ${truncate(block.code)}`,
+          `Copied from reply ${block.age}: ${preview(block.code)}`,
           "info",
         );
       } catch (err) {

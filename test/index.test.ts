@@ -52,7 +52,7 @@ test("counts age by assistant reply, not by entry", () => {
   ]);
 });
 
-test("collects fenced blocks and bash tool calls in order", () => {
+test("lists fenced blocks before bash tool calls", () => {
   const branch = [
     assistant(
       { type: "text", text: "```sh\necho from prose\n```\n\n```\nno lang\n```" },
@@ -66,6 +66,34 @@ test("collects fenced blocks and bash tool calls in order", () => {
     { age: 1, lang: "", code: "no lang" },
     { age: 1, lang: "bash", code: "printf from-tool" },
   ]);
+});
+
+test("puts older fenced blocks ahead of newer bash tool calls", () => {
+  const branch = [
+    assistant(fenced("old fence")),
+    assistant({ type: "toolCall", name: "bash", arguments: { command: "ls" } }),
+  ];
+
+  assert.deepEqual(findRecentBlocks(branch), [
+    { age: 2, lang: "bash", code: "old fence" },
+    { age: 1, lang: "bash", code: "ls" },
+  ]);
+});
+
+test("handles nested, tilde and symbol-tagged fences", () => {
+  const text = "````md\n```bash\nls\n```\n````\n\n~~~c++\nint x;\n~~~";
+
+  assert.deepEqual(extractFencedBlocks(text), [
+    { lang: "md", code: "```bash\nls\n```" },
+    { lang: "bash", code: "ls" },
+    { lang: "c++", code: "int x;" },
+  ]);
+});
+
+test("dedents fences nested under list items", () => {
+  const text = "1. Apply:\n   ```yaml\n   a:\n     b: 1\n   ```";
+
+  assert.deepEqual(extractFencedBlocks(text), [{ lang: "yaml", code: "a:\n  b: 1" }]);
 });
 
 test("preserves newlines inside a fenced script", () => {
